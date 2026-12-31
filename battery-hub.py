@@ -4,32 +4,15 @@
 Battery Hub - Fedora / XFCE
 ---------------------------
 
-Programma che gira in background e mostra nella barra delle applicazioni (panel
-di XFCE, tramite AppIndicator / StatusNotifierItem) la percentuale di batteria
-dei dispositivi wireless connessi (Bluetooth e ricevitori USB wireless).
+Mostra nella barra delle applicazioni (AppIndicator / StatusNotifierItem)
+la percentuale di batteria dei dispositivi wireless connessi (Bluetooth e
+ricevitori USB wireless).
 
-Posizionamento:
-  L'indicatore viene inserito automaticamente nell'area di notifica del pannello
-  (system tray). Per averlo esattamente affianco all'orario:
-  1. Apri "Preferenze pannello" -> "Elementi".
-  2. Assicurati che il plugin "Area di notifica" (Status Notifier) sia presente.
-  3. Sposta l'elemento "Orologio" e l'elemento "Area di notifica" uno accanto
-     all'altro nell'ordine desiderato. L'indicatore apparirà all'interno
-     dell'area di notifica con le stesse dimensioni degli altri elementi.
-
-Dipendenze (Fedora):
-  sudo dnf install python3-gobject python3-dbus gir1.2-ayatanaappindicator3-0.1 \
-                   bluez upower
-
-Esecuzione:
-  python3 battery-hub.py            # primo avvio (test)
-  ./install.sh                      # installa e abilita l'avvio automatico
-
-Autore: Battery Hub per XFCE
+Interfaccia in stile moderno ("Battery Hub" per Windows): popup arrotondato,
+card per ogni dispositivo, percentuale colorata e barra a pillola.
 """
 
 import argparse
-import os
 import re
 import signal
 import subprocess
@@ -38,14 +21,10 @@ import time
 
 import gi
 
-# ---------------------------------------------------------------------------
-# GTK / AppIndicator
-# ---------------------------------------------------------------------------
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib  # noqa: E402
+from gi.repository import Gtk, GLib, Gdk  # noqa: E402
 
-# Cerca di caricare AppIndicator (Ayatana prima, poi classic), altrimenti
-# nessuna barra (modalità solo console / debug).
+# Carica AppIndicator (Ayatana prima, classic poi)
 AppIndicator = None  # type: ignore
 for _mod_name, _mod_ver in (
     ("AyatanaAppIndicator3", "0.1"),
@@ -66,21 +45,17 @@ if AppIndicator is None:
         except Exception:
             AppIndicator = None
 
-# ---------------------------------------------------------------------------
-# D-Bus (opzionale, usato per Bluetooth Battery1 se disponibile)
-# ---------------------------------------------------------------------------
 try:
     import dbus  # type: ignore
 
     DBUS_AVAILABLE = True
-except Exception:  # pragma: no cover
+except Exception:
     DBUS_AVAILABLE = False
 
 APP_ID = "battery-hub"
 INDICATOR_ICON = "battery-full-charged-symbolic"
 REFRESH_SECONDS = 30
 
-# Icone per tipo di dispositivo
 ICON_BY_TYPE = {
     "mouse": "input-mouse-symbolic",
     "keyboard": "input-keyboard-symbolic",
@@ -98,22 +73,78 @@ ICON_BY_TYPE = {
 }
 
 # ---------------------------------------------------------------------------
-# Utilità
+# CSS moderno
 # ---------------------------------------------------------------------------
+
+CSS = b"""
+#hub-window {
+    background-color: rgba(24, 24, 32, 0.98);
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 4px;
+}
+#hub-title {
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 15px;
+}
+#hub-subtitle {
+    color: #9a9aab;
+    font-size: 11px;
+}
+.card {
+    background-color: rgba(255, 255, 255, 0.06);
+    border-radius: 12px;
+    padding: 12px;
+}
+.card-name {
+    color: #ffffff;
+    font-weight: 600;
+}
+.card-kind {
+    color: #9a9aab;
+    font-size: 11px;
+}
+.card-pct {
+    font-weight: 800;
+    font-size: 20px;
+}
+.pct-high { color: #3ddc84; }
+.pct-mid  { color: #ffb020; }
+.pct-low  { color: #ff5c5c; }
+progressbar.battery-bar trough {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    min-height: 8px;
+}
+progressbar.battery-bar progress {
+    border-radius: 6px;
+    min-height: 8px;
+}
+progressbar.battery-bar.high progress { background-color: #3ddc84; }
+progressbar.battery-bar.mid  progress { background-color: #ffb020; }
+progressbar.battery-bar.low  progress { background-color: #ff5c5c; }
+#empty-label { color: #9a9aab; }
+button.hub-btn {
+    background: rgba(255,255,255,0.06);
+    border: none;
+    color: #d0d0dd;
+    border-radius: 8px;
+    padding: 4px 10px;
+}
+button.hub-btn:hover { background: rgba(255,255,255,0.12); }
+"""
 
 
 def _run(cmd, timeout=8):
-    """Esegue un comando e restituisce (returncode, stdout, stderr)."""
     try:
-        p = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout
-        )
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except FileNotFoundError:
         return 127, "", "comando non trovato: " + cmd[0]
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
-    except Exception as exc:  # pragma: no cover
+    except Exception as exc:
         return 1, "", str(exc)
 
 
@@ -122,7 +153,6 @@ def _icon_for(kind):
 
 
 def _battery_icon(percentage):
-    """Ritorna il nome di un'icona simbolica in base alla percentuale."""
     if percentage is None:
         return "battery-missing-symbolic"
     if percentage >= 80:
@@ -134,6 +164,16 @@ def _battery_icon(percentage):
     if percentage >= 20:
         return "battery-low-symbolic"
     return "battery-empty-symbolic"
+
+
+def _level_class(percentage):
+    if percentage is None:
+        return "mid"
+    if percentage >= 50:
+        return "high"
+    if percentage >= 20:
+        return "mid"
+    return "low"
 
 
 # ---------------------------------------------------------------------------
@@ -152,12 +192,11 @@ class Device:
         self.source = source
         self.mac = mac
 
-    def __repr__(self):  # pragma: no cover
+    def __repr__(self):
         return f"Device({self.name!r}, {self.percentage}%, {self.source})"
 
 
 def _parse_bluetooth_battery_line(info_text):
-    """Estrae la percentuale da `bluetoothctl info <mac>`."""
     for line in info_text.splitlines():
         line = line.strip().lower()
         if "battery percentage" in line:
@@ -171,7 +210,6 @@ def _parse_bluetooth_battery_line(info_text):
 
 
 def discover_bluez_dbus():
-    """Usa org.bluez tramite D-Bus (moderno, affidabile)."""
     devices = []
     if not DBUS_AVAILABLE:
         return devices
@@ -185,17 +223,12 @@ def discover_bluez_dbus():
 
     for path, interfaces in objects.items():
         dev = interfaces.get("org.bluez.Device1")
-        if not dev:
-            continue
-        if not bool(dev.get("Connected", False)):
+        if not dev or not bool(dev.get("Connected", False)):
             continue
         name = str(
             dev.get("Name") or dev.get("Alias") or dev.get("Address") or "Dispositivo Bluetooth"
         )
         mac = str(dev.get("Address", ""))
-        kind = "bluetooth"
-
-        # Cerca interfaccia Battery1 (può essere sul device o su un child)
         pct = None
         batt_iface = interfaces.get("org.bluez.Battery1")
         if batt_iface and "Percentage" in batt_iface:
@@ -203,7 +236,6 @@ def discover_bluez_dbus():
                 pct = int(batt_iface["Percentage"])
             except (ValueError, TypeError):
                 pct = None
-        # Fallback: controlla tutti gli interfacci del path per Battery1
         if pct is None:
             for iface_name, iface_props in interfaces.items():
                 if "Battery1" in iface_name and "Percentage" in iface_props:
@@ -212,27 +244,17 @@ def discover_bluez_dbus():
                     except (ValueError, TypeError):
                         pass
                     break
-
         devices.append(
-            Device(
-                uid=f"bluez:{mac or path}",
-                name=name,
-                kind=kind,
-                percentage=pct,
-                source="bluez",
-                mac=mac,
-            )
+            Device(f"bluez:{mac or path}", name, "bluetooth", pct, "bluez", mac)
         )
     return devices
 
 
 def discover_bluetoothctl():
-    """Fallback usando `bluetoothctl` CLI."""
     devices = []
     rc, out, _ = _run(["bluetoothctl", "devices", "Connected"], timeout=10)
     if rc != 0 or not out:
         return devices
-
     for line in out.splitlines():
         line = line.strip()
         if not line.startswith("Device"):
@@ -240,49 +262,30 @@ def discover_bluetoothctl():
         parts = line.split(None, 2)
         if len(parts) < 3:
             continue
-        mac = parts[1]
-        name = parts[2]
+        mac, name = parts[1], parts[2]
         _, info, _ = _run(["bluetoothctl", "info", mac], timeout=10)
         pct = _parse_bluetooth_battery_line(info)
         devices.append(
-            Device(
-                uid=f"btcli:{mac}",
-                name=name,
-                kind="bluetooth",
-                percentage=pct,
-                source="bluetoothctl",
-                mac=mac,
-            )
+            Device(f"btcli:{mac}", name, "bluetooth", pct, "bluetoothctl", mac)
         )
     return devices
 
 
-def _upower_is_system_battery(fields, model):
-    """Restituisce True se questo dispositivo è la batteria interna del portatile."""
-    devtype = fields.get("type", "").lower()
-    # Se UPower lo classifica come 'battery' e non c'è un pattern specifico di
-    # periferica esterna (Logitech Unifying, iBasso, ecc.) -> è il sistema.
-    if devtype != "battery":
-        return False
-    model_low = model.lower()
-    if any(p in model_low for p in ("unifying", "hidpp", "ibasso", "logitech")):
-        return False
-    return True
-
-
 def discover_upower():
-    """Usa `upower` per periferiche wireless (ricevitori USB, ecc.)."""
     devices = []
     rc, out, _ = _run(["upower", "-e"], timeout=10)
     if rc != 0:
         return devices
 
-    paths = [l.strip() for l in out.splitlines() if l.strip().startswith("/org/freedesktop/UPower/devices/")]
+    paths = [
+        l.strip()
+        for l in out.splitlines()
+        if l.strip().startswith("/org/freedesktop/UPower/devices/")
+    ]
     for path in paths:
         _, info, _ = _run(["upower", "-i", path], timeout=10)
         if not info:
             continue
-
         fields = {}
         for line in info.splitlines():
             if ":" in line:
@@ -300,8 +303,6 @@ def discover_upower():
 
         devtype = fields.get("type", "").lower()
         kind = None
-
-        # Solo dispositivi wireless noti: mouse, keyboard, headset, gamepad...
         if "mouse" in devtype:
             kind = "mouse"
         elif "keyboard" in devtype:
@@ -312,43 +313,25 @@ def discover_upower():
             kind = "gamepad"
 
         if kind is None:
-            # Alcuni ricevitori wireless (es. Logitech Unifying) possono apparire
-            # con type "battery" ma con modello che rivela il tipo.
             model_low = model.lower()
             if devtype == "battery" and any(
                 p in model_low for p in ("unifying", "hidpp", "ibasso", "logitech")
             ):
                 kind = "usb"
             else:
-                continue  # non è una periferica wireless
+                continue
 
-        devices.append(
-            Device(
-                uid=f"upower:{path}",
-                name=model,
-                kind=kind,
-                percentage=pct,
-                source="upower",
-            )
-        )
+        devices.append(Device(f"upower:{path}", model, kind, pct, "upower"))
     return devices
 
 
 def collect_devices():
-    """Raccoglie e de-duplica i dispositivi wireless trovati."""
     found = []
-
-    # 1. D-Bus bluez (più affidabile)
     found.extend(discover_bluez_dbus())
-
-    # 2. bluetoothctl come fallback (se D-Bus non ha trovato nulla)
     if not found:
         found.extend(discover_bluetoothctl())
-
-    # 3. UPower per USB wireless e periferiche non-Bluetooth
     found.extend(discover_upower())
 
-    # De-duplica per nome (case-insensitive), tenendo la migliore percentuale
     best = {}
     for d in found:
         key = d.name.strip().lower()
@@ -360,7 +343,6 @@ def collect_devices():
                 prev.percentage is None or d.percentage > prev.percentage
             ):
                 best[key] = d
-            # Unifica la MAC se mancante
             if not prev.mac and d.mac:
                 prev.mac = d.mac
     return list(best.values())
@@ -379,8 +361,30 @@ class BatteryHub:
         self.status_icon = None
         self.menu = None
         self.window = None
+        self._install_css()
         self._build_ui()
-        self._refresh_scheduled = False
+
+    def _install_css(self):
+        try:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+        except Exception:
+            pass
+
+    def _set_indicator_icon(self, icon):
+        if not self.indicator:
+            return
+        try:
+            self.indicator.set_icon_full(icon, "Battery Hub")
+        except Exception:
+            try:
+                self.indicator.set_icon(icon)
+            except Exception:
+                pass
 
     # -- UI -----------------------------------------------------------------
     def _build_ui(self):
@@ -397,43 +401,91 @@ class BatteryHub:
             self.indicator.set_menu(self.menu)
             self._update_indicator_label([])
         elif not self.no_indicator:
-            # Fallback: Gtk.StatusIcon (legacy tray)
             self.status_icon = Gtk.StatusIcon.new_from_icon_name(INDICATOR_ICON)
             self.status_icon.set_title("Battery Hub")
             self.status_icon.connect("popup-menu", self._on_status_icon_popup)
             self.status_icon.connect("activate", self._toggle_window)
 
-        # Finestra popup con dettagli (cliccabile dall'indicatore)
+        # --- finestra popup moderna ---
         self.window = Gtk.Window.new(Gtk.WindowType.TOPLEVEL)
-        self.window.set_title("Battery Hub - Dispositivi wireless")
+        self.window.set_name("hub-window")
+        self.window.set_title("Battery Hub")
+        self.window.set_decorated(False)
         self.window.set_resizable(False)
-        self.window.set_decorated(True)
         self.window.set_keep_above(True)
+        self.window.set_skip_taskbar_hint(True)
+        self.window.set_skip_pager_hint(True)
+        self.window.set_default_size(340, -1)
         self.window.connect("destroy", lambda w: w.hide())
 
-        self.window_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.window_vbox.set_margin_top(12)
-        self.window_vbox.set_margin_bottom(12)
-        self.window_vbox.set_margin_start(12)
-        self.window_vbox.set_margin_end(12)
+        screen = self.window.get_screen()
+        try:
+            visual = screen.get_rgba_visual()
+            if visual is not None:
+                self.window.set_visual(visual)
+            self.window.set_app_paintable(True)
+        except Exception:
+            pass
+
+        self.window_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.window_vbox.set_margin_top(14)
+        self.window_vbox.set_margin_bottom(14)
+        self.window_vbox.set_margin_start(14)
+        self.window_vbox.set_margin_end(14)
         self.window.add(self.window_vbox)
 
-        # Pulsante chiudi / aggiorna
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        btn_refresh = Gtk.Button.new_with_label("Aggiorna")
-        btn_refresh.connect("clicked", lambda b: self._refresh(force_ui=True))
-        btn_close = Gtk.Button.new_with_label("Chiudi")
-        btn_close.connect("clicked", lambda b: self.window.hide())
-        btn_box.pack_start(btn_refresh, False, False, 0)
-        btn_box.pack_end(btn_close, False, False, 0)
-        self.window_vbox.pack_start(btn_box, False, False, 0)
+        # Header con titolo trascinabile e pulsanti
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        title = Gtk.Label.new("Battery Hub")
+        title.set_name("hub-title")
+        title.set_xalign(0)
+        subtitle = Gtk.Label.new("Dispositivi wireless")
+        subtitle.set_name("hub-subtitle")
+        subtitle.set_xalign(0)
+        title_box.pack_start(title, False, False, 0)
+        title_box.pack_start(subtitle, False, False, 0)
+        header.pack_start(title_box, True, True, 0)
 
-        self.list_box = Gtk.ListBox()
-        self.list_box.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.window_vbox.pack_start(self.list_box, True, True, 0)
+        btn_refresh = Gtk.Button.new_from_icon_name(
+            "view-refresh-symbolic", Gtk.IconSize.BUTTON
+        )
+        btn_refresh.set_relief(Gtk.ReliefStyle.NONE)
+        btn_refresh.get_style_context().add_class("hub-btn")
+        btn_refresh.set_tooltip_text("Aggiorna")
+        btn_refresh.connect("clicked", lambda b: self._refresh(force_ui=True))
+        header.pack_start(btn_refresh, False, False, 0)
+
+        btn_close = Gtk.Button.new_from_icon_name(
+            "window-close-symbolic", Gtk.IconSize.BUTTON
+        )
+        btn_close.set_relief(Gtk.ReliefStyle.NONE)
+        btn_close.get_style_context().add_class("hub-btn")
+        btn_close.set_tooltip_text("Chiudi")
+        btn_close.connect("clicked", lambda b: self.window.hide())
+        header.pack_start(btn_close, False, False, 0)
+
+        # Rendere l'header trascinabile
+        header.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        header.connect("button-press-event", self._on_header_press)
+        self.window_vbox.pack_start(header, False, False, 0)
+
+        # Contenitore card
+        self.cards_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.window_vbox.pack_start(self.cards_box, True, True, 0)
 
         self.window.show_all()
         self.window.hide()
+
+    def _on_header_press(self, widget, event):
+        if event.button == 1:
+            try:
+                self.window.begin_move_drag(
+                    event.button, int(event.x_root), int(event.y_root), event.time
+                )
+            except Exception:
+                pass
+        return False
 
     def _clear_menu(self):
         for child in self.menu.get_children():
@@ -451,11 +503,12 @@ class BatteryHub:
                     self.indicator.set_label(f"{lowest.percentage}%", lowest.name)
                 else:
                     self.indicator.set_label("?", "Battery Hub")
-                icon = _battery_icon(lowest.percentage if lowest else None)
-                self.indicator.set_icon(icon)
+                self._set_indicator_icon(
+                    _battery_icon(lowest.percentage if lowest else None)
+                )
             else:
                 self.indicator.set_label("–", "Battery Hub")
-                self.indicator.set_icon(INDICATOR_ICON)
+                self._set_indicator_icon(INDICATOR_ICON)
 
     def _build_menu(self, devices):
         self._clear_menu()
@@ -468,41 +521,21 @@ class BatteryHub:
             for d in sorted(
                 devices, key=lambda x: (x.percentage is None, x.percentage or 101)
             ):
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                row.set_margin_top(2)
-                row.set_margin_bottom(2)
-
-                icon = Gtk.Image.new_from_icon_name(
-                    _icon_for(d.kind), Gtk.IconSize.SMALL_TOOLBAR
-                )
-                row.pack_start(icon, False, False, 0)
-
-                label = Gtk.Label.new(d.name)
-                label.set_xalign(0)
-                label.set_hexpand(True)
-                row.pack_start(label, True, True, 0)
-
                 pct_text = f"{d.percentage}%" if d.percentage is not None else "–%"
-                pct_label = Gtk.Label.new(pct_text)
-                pct_label.set_xalign(1)
-                pct_label.set_width_chars(5)
-                row.pack_start(pct_label, False, False, 0)
-
-                mi = Gtk.MenuItem()
-                mi.add(row)
-                mi.connect("activate", self._on_device_clicked, d)
-                self.menu.append(mi)
+                item = Gtk.MenuItem.new_with_label(f"{d.name}  —  {pct_text}")
+                item.connect("activate", self._on_device_clicked, d)
+                self.menu.append(item)
 
         sep = Gtk.SeparatorMenuItem()
         self.menu.append(sep)
 
+        item_open = Gtk.MenuItem.new_with_label("Apri Battery Hub")
+        item_open.connect("activate", lambda i: self._toggle_window())
+        self.menu.append(item_open)
+
         item_refresh = Gtk.MenuItem.new_with_label("Aggiorna ora")
         item_refresh.connect("activate", lambda i: self._refresh(force_ui=True))
         self.menu.append(item_refresh)
-
-        item_show = Gtk.MenuItem.new_with_label("Mostra dettagli")
-        item_show.connect("activate", lambda i: self._toggle_window())
-        self.menu.append(item_show)
 
         item_quit = Gtk.MenuItem.new_with_label("Esci")
         item_quit.connect("activate", lambda i: Gtk.main_quit())
@@ -510,53 +543,60 @@ class BatteryHub:
 
         self.menu.show_all()
 
+    def _make_card(self, d):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.get_style_context().add_class("card")
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        icon = Gtk.Image.new_from_icon_name(_icon_for(d.kind), Gtk.IconSize.DIALOG)
+        top.pack_start(icon, False, False, 0)
+
+        name_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        name = Gtk.Label.new(d.name)
+        name.get_style_context().add_class("card-name")
+        name.set_xalign(0)
+        name.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        kind = Gtk.Label.new(d.kind.capitalize())
+        kind.get_style_context().add_class("card-kind")
+        kind.set_xalign(0)
+        name_box.pack_start(name, False, False, 0)
+        name_box.pack_start(kind, False, False, 0)
+        top.pack_start(name_box, True, True, 0)
+
+        pct = d.percentage
+        pct_text = f"{pct}%" if pct is not None else "–"
+        pct_label = Gtk.Label.new(pct_text)
+        pct_label.get_style_context().add_class("card-pct")
+        pct_label.get_style_context().add_class(f"pct-{_level_class(pct)}")
+        pct_label.set_valign(Gtk.Align.CENTER)
+        top.pack_start(pct_label, False, False, 0)
+        card.pack_start(top, False, False, 0)
+
+        bar = Gtk.ProgressBar()
+        bar.get_style_context().add_class("battery-bar")
+        bar.get_style_context().add_class(_level_class(pct))
+        bar.set_fraction((pct or 0) / 100.0)
+        card.pack_start(bar, False, False, 0)
+
+        return card
+
     def _build_window_list(self, devices):
-        for child in self.list_box.get_children():
-            self.list_box.remove(child)
+        for child in self.cards_box.get_children():
+            self.cards_box.remove(child)
 
         if not devices:
-            lbl = Gtk.Label.new("Nessun dispositivo wireless rilevato.")
-            lbl.set_xalign(0.5)
-            self.list_box.add(lbl)
+            lbl = Gtk.Label.new("Nessun dispositivo con batteria rilevato")
+            lbl.set_name("empty-label")
+            lbl.set_margin_top(16)
+            lbl.set_margin_bottom(16)
+            self.cards_box.pack_start(lbl, True, True, 0)
         else:
-            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            h_name = Gtk.Label.new("Dispositivo")
-            h_name.set_xalign(0)
-            h_name.set_hexpand(True)
-            h_pct = Gtk.Label.new("Batteria")
-            h_pct.set_xalign(1)
-            header.pack_start(h_name, True, True, 0)
-            header.pack_start(h_pct, False, False, 0)
-            self.list_box.add(header)
+            for d in sorted(
+                devices, key=lambda x: (x.percentage is None, x.percentage or 101)
+            ):
+                self.cards_box.pack_start(self._make_card(d), False, False, 0)
 
-            sep = Gtk.Separator()
-            self.list_box.add(sep)
-
-            for d in devices:
-                row = Gtk.ListBoxRow()
-                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-                box.set_margin_top(8)
-                box.set_margin_bottom(8)
-                box.set_margin_start(8)
-                box.set_margin_end(8)
-
-                icon = Gtk.Image.new_from_icon_name(_icon_for(d.kind), Gtk.IconSize.DIALOG)
-                box.pack_start(icon, False, False, 0)
-
-                label = Gtk.Label.new(d.name)
-                label.set_xalign(0)
-                label.set_hexpand(True)
-                box.pack_start(label, True, True, 0)
-
-                pct = d.percentage if d.percentage is not None else 0
-                bar = Gtk.ProgressBar()
-                bar.set_fraction(pct / 100.0)
-                box.pack_start(bar, False, False, 0)
-
-                row.add(box)
-                self.list_box.add(row)
-
-        self.list_box.show_all()
+        self.cards_box.show_all()
 
     # -- Logica -------------------------------------------------------------
     def _refresh(self, force_ui=False):
@@ -569,7 +609,7 @@ class BatteryHub:
         self._build_menu(devices)
         if force_ui or self.window.get_visible():
             self._build_window_list(devices)
-        return False  # non rieseguire il timeout qui
+        return False
 
     def _schedule_refresh(self):
         GLib.timeout_add_seconds(REFRESH_SECONDS, self._on_timeout)
@@ -581,7 +621,6 @@ class BatteryHub:
 
     # -- Callback -----------------------------------------------------------
     def _on_device_clicked(self, item, device):
-        # Click su un dispositivo: mostra la finestra dettagli
         self._build_window_list([device])
         self._present_window()
 
@@ -595,57 +634,43 @@ class BatteryHub:
             self._present_window()
 
     def _present_window(self):
-        # Posiziona la finestra vicino al pannello (in alto, a destra) se
-        # possibile, altrimenti al centro dello schermo.
-        self.window.set_transient_for(None)
+        self._refresh(force_ui=True)
+        self.window.show_all()
         self.window.present()
-        self.window.move(60, 40)
+        # Posiziona in alto a destra, sotto il pannello
+        try:
+            display = Gdk.Display.get_default()
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+            geo = monitor.get_geometry()
+            w, h = self.window.get_size()
+            self.window.move(geo.x + geo.width - w - 16, geo.y + 48)
+        except Exception:
+            self.window.move(60, 40)
 
     def run(self):
-        # Gestione pulita di SIGTERM / SIGINT
         signal.signal(signal.SIGTERM, lambda *a: Gtk.main_quit())
         signal.signal(signal.SIGINT, lambda *a: Gtk.main_quit())
-
         self._refresh(force_ui=True)
         self._schedule_refresh()
         Gtk.main()
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 
 def main():
     parser = argparse.ArgumentParser(
         description="Battery Hub - monitora la batteria dei dispositivi wireless."
     )
-    parser.add_argument(
-        "--debug", action="store_true", help="Stampa debug dei dispositivi rilevati"
-    )
-    parser.add_argument(
-        "--once", action="store_true", help="Esegue una sola rilevazione ed esce"
-    )
-    parser.add_argument(
-        "--no-indicator",
-        action="store_true",
-        help="Non usa AppIndicator (solo console / debug)",
-    )
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--no-indicator", action="store_true")
     args = parser.parse_args()
 
     if args.once:
-        devices = collect_devices()
-        for d in devices:
-            pct = (
-                f"{d.percentage}%"
-                if d.percentage is not None
-                else "–"
-            )
+        for d in collect_devices():
+            pct = f"{d.percentage}%" if d.percentage is not None else "–"
             print(f"{d.name:30s} {d.kind:10s} {pct:>5s}  [{d.source}]")
         return 0
 
-    app = BatteryHub(debug=args.debug, no_indicator=args.no_indicator)
-    app.run()
+    BatteryHub(debug=args.debug, no_indicator=args.no_indicator).run()
     return 0
 
 
